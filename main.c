@@ -1,84 +1,138 @@
-#include "stm32f4xx.h"
-#include <stdio.h>
-#include <string.h>
-#include <stdint.h>
-#include <math.h>
-
 /* ============================================================================
- * PROJECT: Dual-Turret Stereo Ultrasonic Radar & Active Target Tracker
- * TARGET : STM32 NUCLEO-F446RE (ARM Cortex-M4 @ 16 MHz HSI, Bare-Metal CMSIS)
+ * Dual-Turret Stereo Ultrasonic Radar (Bare-Metal CMSIS C — STM32 NUCLEO-F446RE)
+ * Clock: 16 MHz HSI | Control Loop: 80 ms Deterministic (12.5 Hz)
  *
- * PHYSICAL HARDWARE GEOMETRY & PIN MAPPING:
- *   - Baseline: 16.0 cm center-to-center spacing along the X-axis.
- *   - LEFT  TURRET (X = -8.0 cm, Extra Sensor):
- *       * Servo PWM : PB10 (TIM2_CH3, AF1, Arduino D6)
- *       * Trig / Echo: PB4 (Output, D5) / PB5 (Input, D4)
- *   - RIGHT TURRET (X = +8.0 cm, Original Sensor):
- *       * Servo PWM : PA1  (TIM2_CH2, AF1, Arduino A1)
- *       * Trig / Echo: PA8 (Output, D7) / PA9 (Input, D8)
- *   - TELEMETRY (USART2 TX via DMA1_Stream6):
- *       * PA2 (AF7) @ 115200 baud, 8N1 -> ST-LINK Virtual COM Port
- *       * Packet Format: "angL,distL,angR,distR,tx,ty,locked\r\n"
- *   - STATUS LED: PA5 (Onboard LD2 -> HIGH when target is locked)
+ * Clean Stable Build:
+ *   - Single 50 Hz-aligned servo update at t=0 + 38 ms quiet settle before ping
+ *   - 32 ms acoustic stagger gap (eliminates Left -> Right crosstalk)
+ *   - Strict CONFIRM_HITS = 3 within 6 cm (no 1-cycle glitch bypass)
+ *   - 1.5 deg tracking deadband + 1.5 deg scan step for smooth, quiet motion
+ *   - Internal pull-down on Echo pins + two-phase SlaveSearch()
+ *
+ * Pinout:
+ *   PB10 -> Left Servo PWM        (TIM2_CH3, AF1, 50 Hz)
+ *   PA1  -> Right Servo PWM       (TIM2_CH2, AF1, 50 Hz)
+ *   PB4  -> Left HC-SR04 TRIG     (GPIO Output, NJTRST pull-up cleared)
+ *   PB5  -> Left HC-SR04 ECHO     (GPIO Input, Pull-Down + Stuck-HIGH recovery)
+ *   PA8  -> Right HC-SR04 TRIG    (GPIO Output, Arduino D7)
+ *   PA9  -> Right HC-SR04 ECHO    (GPIO Input, Pull-Down, Arduino D8)
+ *   PA2  -> ST-LINK Telemetry TX  (USART2_TX, AF7, 115200 baud via DMA1_Stream6)
+ *   PA5  -> Onboard Green LED     (LD2: ON = Target Locked)
+ *   PB8  -> Modulino Buzzer SCL   (I2C1_SCL, AF4, 100 kHz, 3.3V ONLY, D15)
+ *   PB9  -> Modulino Buzzer SDA   (I2C1_SDA, AF4, 100 kHz, 3.3V ONLY, D14)
  * ============================================================================ */
 
-#define SYSCLK_HZ           16000000UL   /* Default internal 16 MHz HSI clock         */
-#define UART_MSG_MAX        80           /* Max DMA transmit buffer size (bytes)      */
+#include "stm32f4xx.h"
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
 
-/* World-space X coordinates (in cm) relative to midpoint origin (0, 0) */
-#define TURRET_L_X          (-8.0f)      /* Left turret mounted 8 cm left of center   */
-#define TURRET_R_X          ( 8.0f)      /* Right turret mounted 8 cm right of center */
+/* ----------------------------------------------------------------------------
+ * System & Timing Configuration
+ * ---------------------------------------------------------------------------- */
+#define SYSCLK_HZ               16000000UL
+#define CYCLE_MS                80UL     /* Fixed 12.5 Hz deterministic loop   */
+#define SETTLE_MS               38UL     /* Full 50 Hz settle before 1st ping  */
+#define PING_GAP_MS             32UL     /* Acoustic decay gap between pings   */
+#define UART_MSG_MAX            64U
 
-/* Ultrasonic sensing and target-lock thresholds */
-#define RANGE_MIN_CM        4.5f         /* Reject <4.5 cm close-range crosstalk      */
-#define LOCK_MAX_CM         20.0f        /* Engage target lock within 20.0 cm         */
-#define DETECT_MAX_CM       45.0f        /* Report echoes up to 45.0 cm to radar HUD  */
-#define ECHO_CAP_US         2800U        /* ~48 cm echo timeout (2800 us / 58)        */
+/* Servo calibration & direction flags */
+#define SERVO_LEFT_TRIM         0.0f
+#define SERVO_RIGHT_TRIM        0.0f
+#define SERVO_LEFT_REVERSE      0
+#define SERVO_RIGHT_REVERSE     0        /* Set to 1 if Right points outward at boot */
+
+/* Ultrasonic driver & range gates */
+#define ECHO_CAP_US             2800UL   /* ~48 cm hard cap on echo wait       */
+#define RANGE_MIN_CM            5.5f     /* Reject near-field ringing          */
+#define DETECT_MAX_CM           45.0f    /* Max valid sensor reading           */
+#define LOCK_MAX_CM             20.0f    /* Primary target lock zone           */
+#define ASSIST_MAX_CM           26.0f    /* Secondary sensor assist window     */
+#define CONFIRM_HITS            3U       /* Strict 3-cycle spatial lock gate   */
+
+/* Stereo geometry (16.0 cm baseline along X-axis) */
+#define TURRET_L_X             -8.0f
+#define TURRET_R_X              8.0f
+#define ALPHA_POS               0.40f    /* Exponential LPF smoothing factor   */
 
 /* Center-cross initial pose (25 deg inward) & outward sweep bounds */
-#define START_LEFT_DEG      65.0f        /* Left starts 25 deg inward right of 90 deg */
-#define START_RIGHT_DEG     115.0f       /* Right starts 25 deg inward left of 90 deg */
-#define SWEEP_SPAN_DEG      85.0f        /* Sweep span: 65->150 deg (L), 115->30 (R)  */
-#define SCAN_STEP_DEG       2.0f         /* Angular step per 65 ms cycle in SCANNING  */
+#define START_LEFT_DEG          65.0f    /* Left starts 25 deg inward of 90    */
+#define START_RIGHT_DEG         115.0f   /* Right starts 25 deg inward of 90   */
+#define SWEEP_SPAN_DEG          85.0f    /* 65->150 deg (L), 115->30 deg (R)   */
+#define SCAN_STEP_DEG           1.5f     /* Smooth scan step per 80 ms cycle   */
 
-/* Mechanical servo safety limits during active tracking */
-#define AIM_MIN_DEG         25.0f
-#define AIM_MAX_DEG         155.0f
+/* Slave local search (single-sensor lock) */
+#define SLAVE_SCAN_MAX_DEG      10.0f    /* Local search amplitude (+/-)       */
+#define SLAVE_SCAN_STEP_DEG     1.5f     /* Search step per cycle              */
 
-/* Closed-loop control & anti-jitter tuning parameters */
-#define KP_TRACK            0.28f        /* Proportional gain for smooth convergence  */
-#define MAX_SERVO_STEP      3.0f         /* Slew-rate limit (deg/cycle) kills jitter  */
-#define CONFIRM_HITS        2U           /* Consecutive valid hits required to lock   */
-#define LOST_LIMIT          14U          /* Cycles (~0.9 s) before releasing lock     */
+/* Same-object spatial arbitration */
+#define AGREE_MAX_CM            6.0f     /* Max L/R separation = same object   */
+#define TRACK_GATE_CM           10.0f    /* Max jump from active track         */
+#define CAND_GATE_CM            6.0f     /* Max jump between confirmation hits */
 
-/* Deterministic loop timing constants (milliseconds) */
-#define SETTLE_MS           28U          /* Mechanical settling time after servo move */
-#define PING_GAP_MS         22U          /* Acoustic decay delay between L & R pings  */
-#define CYCLE_MS            65U          /* Fixed total control loop period (~15.4 Hz)*/
+/* Mechanical servo safety limits & closed-loop tracking gains */
+#define AIM_MIN_DEG             30.0f    /* Prevents turret-to-turret sighting */
+#define AIM_MAX_DEG             150.0f
+#define KP_TRACK                0.32f    /* Proportional gain                  */
+#define DEADBAND_DEG            1.5f     /* Hold steady inside +/-1.5 deg      */
+#define MAX_SERVO_STEP          2.5f     /* Smooth tracking slew limit         */
+#define MAX_CUE_STEP            4.0f     /* Direct Slave transit to cue angle  */
+#define LOST_LIMIT              12U      /* Cycles (~0.96 s) before unlock     */
 
-/* Servo mechanical calibration (set REVERSE to 1 if horn rotates opposite) */
-#define SERVO_LEFT_REVERSE  0
-#define SERVO_RIGHT_REVERSE 0
-#define SERVO_LEFT_TRIM     0.0f
-#define SERVO_RIGHT_TRIM    0.0f
+/* Modulino Buzzer I2C1 parameters (7-bit 0x1E -> 8-bit write 0x3C) */
+#define MODULINO_BUZZER_ADDR_W  (0x1EU << 1U)
+#define I2C_TIMEOUT_US          2500UL
 
-/* Volatile state shared with SysTick and DMA1_Stream6 ISRs */
+#define D2R                     0.0174532925f
+#define R2D                     57.2957795f
+
+/* ----------------------------------------------------------------------------
+ * Global State & Data Structures
+ * ---------------------------------------------------------------------------- */
 static volatile uint32_t g_msTicks  = 0;
 static volatile uint8_t  g_uartBusy = 0;
 static char              g_uartTxBuf[UART_MSG_MAX];
 
-/* ----------------------------------------------------------------------------
- * SysTick Interrupt Handler & 1 ms Timebase Initialization
- * Provides a non-blocking millisecond clock without an RTOS scheduler.
- * ---------------------------------------------------------------------------- */
-void SysTick_Handler(void) { g_msTicks++; }
+typedef struct {
+    GPIO_TypeDef *trigPort;
+    uint32_t      trigPin;
+    GPIO_TypeDef *echoPort;
+    uint32_t      echoPin;
+} Sonar;
+
+static const Sonar g_sonar[2] = {
+    { GPIOB, 4U, GPIOB, 5U },   /* Index 0: LEFT  Turret (PB4 Trig, PB5 Echo) */
+    { GPIOA, 8U, GPIOA, 9U }    /* Index 1: RIGHT Turret (PA8 Trig, PA9 Echo) */
+};
+
+typedef struct {
+    uint8_t locked;          /* 0 = SCANNING, 1 = LOCKED onto target          */
+    uint8_t hit_streak;      /* Consecutive spatially-consistent <20 cm hits  */
+    float   angL, angR;      /* Commanded turret angles for next cycle (deg)  */
+    float   out_offset;      /* Outward sweep offset (0..85 deg)              */
+    float   out_dir;         /* +1.0 = sweeping outward, -1.0 = inward        */
+    float   tx, ty;          /* Smoothed fused target position (cm)           */
+    uint8_t misses;          /* Consecutive missed cycles while locked        */
+    float   slave_scan;      /* Local search offset (-10..+10 deg) for slave  */
+    float   slave_dir;       /* Direction of slave local sweep (+1 or -1)     */
+    float   cand_x, cand_y;  /* Candidate position while confirming a lock    */
+} Track;
+
+/* ============================================================================
+ * MEMBER 1: Timebase, LED, Dual PWM Servos, Ultrasonic Driver, DMA UART & I2C1
+ * ============================================================================ */
+
+void SysTick_Handler(void) {
+    g_msTicks++;
+}
 
 static void SysTick_1ms_Init(void) {
-    SysTick->LOAD = (SYSCLK_HZ / 1000UL) - 1UL; /* 16,000 ticks = 1.0 ms @ 16 MHz */
+    SysTick->LOAD = (SYSCLK_HZ / 1000UL) - 1UL; /* 16,000 ticks = 1.0 ms */
     SysTick->VAL  = 0UL;
-    SysTick->CTRL = SysTick_CTRL_CLKSOURCE_Msk |  /* Processor clock (AHB)          */
-                    SysTick_CTRL_TICKINT_Msk   |  /* Enable SysTick interrupt       */
-                    SysTick_CTRL_ENABLE_Msk;      /* Start counter                  */
+    SysTick->CTRL = SysTick_CTRL_CLKSOURCE_Msk |
+                    SysTick_CTRL_TICKINT_Msk   |
+                    SysTick_CTRL_ENABLE_Msk;
 }
 
 static void Delay_ms(uint32_t ms) {
@@ -86,17 +140,12 @@ static void Delay_ms(uint32_t ms) {
     while ((g_msTicks - start) < ms) { }
 }
 
-/* Configure PA5 (User LED LD2) as push-pull output for visual lock indication */
 static void LED_Init(void) {
     RCC->AHB1ENR |= RCC_AHB1ENR_GPIOAEN;
     GPIOA->MODER &= ~(3UL << (5U * 2U));
     GPIOA->MODER |=  (1UL << (5U * 2U));
 }
 
-/* ----------------------------------------------------------------------------
- * Dual Servo PWM Initialization (TIM2_CH2 on PA1, TIM2_CH3 on PB10)
- * Generates standard 50 Hz (20 ms period) PWM with 1 us timer resolution.
- * ---------------------------------------------------------------------------- */
 static void Servos_Init(void) {
     RCC->AHB1ENR |= RCC_AHB1ENR_GPIOAEN | RCC_AHB1ENR_GPIOBEN;
     RCC->APB1ENR |= RCC_APB1ENR_TIM2EN;
@@ -113,25 +162,22 @@ static void Servos_Init(void) {
     GPIOB->AFR[1] &= ~(0xFUL << ((10U - 8U) * 4U));
     GPIOB->AFR[1] |=  (1UL << ((10U - 8U) * 4U));
 
-    TIM2->PSC   = (SYSCLK_HZ / 1000000UL) - 1UL; /* Prescaler = 15 -> 1 MHz (1 us) */
-    TIM2->ARR   = 20000UL - 1UL;                 /* Auto-reload = 20,000 us (50 Hz)*/
-    TIM2->CCR2  = 1500UL;                        /* Default neutral pulse (90 deg) */
+    TIM2->PSC   = (SYSCLK_HZ / 1000000UL) - 1UL; /* 1 MHz (1 us/tick)        */
+    TIM2->ARR   = 20000UL - 1UL;                 /* 20,000 us = 50 Hz        */
+    TIM2->CCR2  = 1500UL;                        /* Neutral 90 deg           */
     TIM2->CCR3  = 1500UL;
 
-    /* PWM Mode 1 with preload enabled on Channels 2 and 3 */
+    /* PWM Mode 1 with preload on Channels 2 and 3 */
     TIM2->CCMR1 &= ~(TIM_CCMR1_OC2M | TIM_CCMR1_CC2S);
     TIM2->CCMR1 |=  (6UL << TIM_CCMR1_OC2M_Pos) | TIM_CCMR1_OC2PE;
     TIM2->CCMR2 &= ~(TIM_CCMR2_OC3M | TIM_CCMR2_CC3S);
     TIM2->CCMR2 |=  (6UL << TIM_CCMR2_OC3M_Pos) | TIM_CCMR2_OC3PE;
 
-    TIM2->CCER  |=  TIM_CCER_CC2E | TIM_CCER_CC3E; /* Enable CH2 & CH3 outputs     */
-    TIM2->EGR    =  TIM_EGR_UG;                    /* Force shadow register update */
-    TIM2->CR1   |=  TIM_CR1_ARPE | TIM_CR1_CEN;    /* Enable auto-reload & timer   */
+    TIM2->CCER  |=  TIM_CCER_CC2E | TIM_CCER_CC3E;
+    TIM2->EGR    =  TIM_EGR_UG;
+    TIM2->CR1   |=  TIM_CR1_ARPE | TIM_CR1_CEN;
 }
 
-/* Convert angle (0..180 deg) to pulse width (500..2500 us) for turret k
- * k = 0 -> Left Turret (PB10 / TIM2_CH3)
- * k = 1 -> Right Turret (PA1 / TIM2_CH2) */
 static void Servo_SetAngle(int k, float deg) {
     deg += (k == 0) ? SERVO_LEFT_TRIM : SERVO_RIGHT_TRIM;
     if ((k == 0 && SERVO_LEFT_REVERSE) || (k == 1 && SERVO_RIGHT_REVERSE)) {
@@ -144,38 +190,26 @@ static void Servo_SetAngle(int k, float deg) {
     else        TIM2->CCR2 = pulse;
 }
 
-/* ----------------------------------------------------------------------------
- * Dual HC-SR04 Ultrasonic Driver & Free-Running 32-Bit Microsecond Timer (TIM5)
- * ---------------------------------------------------------------------------- */
-typedef struct {
-    GPIO_TypeDef *trigPort; uint32_t trigPin;
-    GPIO_TypeDef *echoPort; uint32_t echoPin;
-} Sonar;
-
-static const Sonar g_sonar[2] = {
-    { GPIOB, 4U, GPIOB, 5U },   /* Index 0: LEFT  Turret (PB4 Trig, PB5 Echo) */
-    { GPIOA, 8U, GPIOA, 9U }    /* Index 1: RIGHT Turret (PA8 Trig, PA9 Echo) */
-};
-
 static void Sonars_Init(void) {
     RCC->AHB1ENR |= RCC_AHB1ENR_GPIOAEN | RCC_AHB1ENR_GPIOBEN;
     RCC->APB1ENR |= RCC_APB1ENR_TIM5EN;
 
     for (int k = 0; k < 2; k++) {
         const Sonar *s = &g_sonar[k];
-        /* Trig pin -> Push-Pull Output, pull-up cleared (overrides PB4 JTRST default) */
+        /* Trig -> Push-Pull Output, pull-up cleared (overrides PB4 NJTRST) */
         s->trigPort->MODER &= ~(3UL << (s->trigPin * 2U));
         s->trigPort->MODER |=  (1UL << (s->trigPin * 2U));
         s->trigPort->PUPDR &= ~(3UL << (s->trigPin * 2U));
         s->trigPort->BSRR   =  (1UL << (s->trigPin + 16U));
 
-        /* Echo pin -> Floating Input */
+        /* Echo -> Input with internal pull-down (suppresses floating EMI noise) */
         s->echoPort->MODER &= ~(3UL << (s->echoPin * 2U));
         s->echoPort->PUPDR &= ~(3UL << (s->echoPin * 2U));
+        s->echoPort->PUPDR |=  (2UL << (s->echoPin * 2U));
     }
 
-    TIM5->PSC = (SYSCLK_HZ / 1000000UL) - 1UL; /* 1 MHz tick (1 us resolution)    */
-    TIM5->ARR = 0xFFFFFFFFUL;                  /* Full 32-bit free-running range  */
+    TIM5->PSC = (SYSCLK_HZ / 1000000UL) - 1UL; /* 1 MHz (1 us resolution)  */
+    TIM5->ARR = 0xFFFFFFFFUL;                  /* 32-bit free-running      */
     TIM5->EGR = TIM_EGR_UG;
     TIM5->CR1 |= TIM_CR1_CEN;
 }
@@ -185,56 +219,42 @@ static void Delay_us(uint32_t us) {
     while ((TIM5->CNT - start) < us) { }
 }
 
-/* Hardware Fault Recovery: Some HC-SR04 modules latch their Echo pin HIGH
- * indefinitely if no acoustic return arrives. Temporarily driving Echo as
- * Output LOW for 500 us resets the comparator without power-cycling. */
 static int Sonar_RecoverEcho(const Sonar *s) {
     uint32_t pos = s->echoPin * 2U;
     s->echoPort->BSRR  = (1UL << (s->echoPin + 16U));
     s->echoPort->MODER = (s->echoPort->MODER & ~(3UL << pos)) | (1UL << pos);
     Delay_us(500U);
-    s->echoPort->MODER &= ~(3UL << pos);       /* Restore pin to high-Z input     */
+    s->echoPort->MODER &= ~(3UL << pos);       /* Restore pull-down input  */
     Delay_us(20U);
     return (s->echoPort->IDR & (1UL << s->echoPin)) == 0U;
 }
 
-/* Trigger sensor k and measure round-trip echo pulse duration in cm */
 static float Sonar_MeasureCm(int k) {
     const Sonar *s = &g_sonar[k];
     const uint32_t em = (1UL << s->echoPin);
 
-    /* Unlatch Echo line if stuck HIGH from a previous timeout */
     if ((s->echoPort->IDR & em) != 0U) {
         if (!Sonar_RecoverEcho(s)) return 0.0f;
     }
 
-    /* Emit 12 us ultrasonic trigger pulse */
     s->trigPort->BSRR = (1UL << s->trigPin);
     Delay_us(12U);
     s->trigPort->BSRR = (1UL << (s->trigPin + 16U));
 
-    /* Wait for rising edge of Echo (bounded to 3 ms) */
     uint32_t t = TIM5->CNT;
     while ((s->echoPort->IDR & em) == 0U) {
         if ((TIM5->CNT - t) > 3000UL) return 0.0f;
     }
 
-    /* Measure HIGH pulse width until falling edge or max range cutoff */
     uint32_t start = TIM5->CNT;
     while (s->echoPort->IDR & em) {
         if ((TIM5->CNT - start) > ECHO_CAP_US) return 0.0f;
     }
 
-    /* Speed of sound (~343 m/s) -> round-trip time / 58.0 = distance in cm */
     float d = (float)(TIM5->CNT - start) / 58.0f;
     return (d < RANGE_MIN_CM || d > DETECT_MAX_CM) ? 0.0f : d;
 }
 
-/* ----------------------------------------------------------------------------
- * Non-Blocking DMA UART Telemetry (USART2 TX -> DMA1 Stream 6, Channel 4)
- * Offloads serial byte transmission from the CPU so real-time sonar timing
- * is never delayed by UART baud-rate waits.
- * ---------------------------------------------------------------------------- */
 static void UART2_Init(void) {
     RCC->AHB1ENR |= RCC_AHB1ENR_GPIOAEN | RCC_AHB1ENR_DMA1EN;
     RCC->APB1ENR |= RCC_APB1ENR_USART2EN;
@@ -245,26 +265,26 @@ static void UART2_Init(void) {
     GPIOA->AFR[0] &= ~(0xFUL << (2U * 4U));
     GPIOA->AFR[0] |=  (7UL << (2U * 4U));
 
-    USART2->BRR = (SYSCLK_HZ + 57600UL) / 115200UL; /* 115200 baud @ 16 MHz     */
-    USART2->CR3 = USART_CR3_DMAT;                    /* Enable DMA TX requests   */
-    USART2->CR1 = USART_CR1_TE | USART_CR1_UE;       /* Enable Transmitter & UART*/
+    USART2->BRR = (SYSCLK_HZ + 57600UL) / 115200UL; /* 115200 baud @ 16 MHz */
+    USART2->CR3 = USART_CR3_DMAT;
+    USART2->CR1 = USART_CR1_TE | USART_CR1_UE;
 
-    /* Configure DMA1 Stream 6 (Channel 4 = USART2_TX, Memory-to-Peripheral) */
+    /* DMA1 Stream 6, Channel 4 = USART2_TX (Memory -> Peripheral) */
     DMA1_Stream6->CR = 0;
     while (DMA1_Stream6->CR & DMA_SxCR_EN) { }
     DMA1_Stream6->PAR  = (uint32_t)&USART2->DR;
     DMA1_Stream6->M0AR = (uint32_t)g_uartTxBuf;
-    DMA1_Stream6->CR   = (4UL << DMA_SxCR_CHSEL_Pos) | /* Channel 4              */
-                         DMA_SxCR_DIR_0               | /* Memory -> Peripheral   */
-                         DMA_SxCR_MINC                | /* Increment memory ptr   */
-                         DMA_SxCR_TCIE                | /* Transfer Complete IRQ  */
-                         DMA_SxCR_TEIE;                 /* Transfer Error IRQ     */
+    DMA1_Stream6->CR   = (4UL << DMA_SxCR_CHSEL_Pos) |
+                         DMA_SxCR_DIR_0               |
+                         DMA_SxCR_MINC                |
+                         DMA_SxCR_TCIE                |
+                         DMA_SxCR_TEIE;
     NVIC_SetPriority(DMA1_Stream6_IRQn, 3);
     NVIC_EnableIRQ(DMA1_Stream6_IRQn);
 }
 
 static void UART2_Send(const char *s) {
-    while (g_uartBusy) { } /* Wait only if previous DMA burst is still active */
+    while (g_uartBusy) { }
     size_t len = strlen(s);
     if (len == 0) return;
     if (len >= UART_MSG_MAX) len = UART_MSG_MAX - 1U;
@@ -276,10 +296,9 @@ static void UART2_Send(const char *s) {
     DMA1->HIFCR = DMA_HIFCR_CTCIF6 | DMA_HIFCR_CHTIF6 | DMA_HIFCR_CTEIF6 |
                   DMA_HIFCR_CDMEIF6 | DMA_HIFCR_CFEIF6;
     DMA1_Stream6->NDTR = (uint32_t)len;
-    DMA1_Stream6->CR  |= DMA_SxCR_EN; /* Launch background DMA transfer */
+    DMA1_Stream6->CR  |= DMA_SxCR_EN;
 }
 
-/* Clear busy flag once DMA finishes transferring all bytes to USART2->DR */
 void DMA1_Stream6_IRQHandler(void) {
     if (DMA1->HISR & (DMA_HISR_TCIF6 | DMA_HISR_TEIF6)) {
         DMA1->HIFCR = DMA_HIFCR_CTCIF6 | DMA_HIFCR_CTEIF6;
@@ -287,156 +306,269 @@ void DMA1_Stream6_IRQHandler(void) {
     }
 }
 
-/* ----------------------------------------------------------------------------
- * Stereo Triangulation & Master-Slave Cooperative Tracking State Machine
- * ---------------------------------------------------------------------------- */
-typedef struct {
-    uint8_t locked;          /* 0 = SCANNING, 1 = LOCKED onto target          */
-    uint8_t hit_streak;      /* Consecutive cycles with <20 cm target hit     */
-    float   angL, angR;      /* Commanded turret angles for next cycle (deg)  */
-    float   out_offset;      /* Outward sweep offset from initial cross pose  */
-    float   out_dir;         /* +1.0 = sweeping outward, -1.0 = inward        */
-    float   tx, ty;          /* Exponentially smoothed target position (cm)   */
-    uint8_t misses;          /* Consecutive missed cycles while locked        */
-    float   slave_scan;      /* Local search dither for blind slave turret    */
-    float   slave_dir;
-} Track;
+static void Buzzer_I2C1_Init(void) {
+    RCC->AHB1ENR |= RCC_AHB1ENR_GPIOBEN;
+    RCC->APB1ENR |= RCC_APB1ENR_I2C1EN;
 
-static float clampf(float v, float lo, float hi) { return (v < lo) ? lo : ((v > hi) ? hi : v); }
+    /* PB8 (SCL) & PB9 (SDA) -> AF4, Open-Drain, Pull-Up */
+    GPIOB->MODER   &= ~((3UL << (8U * 2U)) | (3UL << (9U * 2U)));
+    GPIOB->MODER   |=  ((2UL << (8U * 2U)) | (2UL << (9U * 2U)));
+    GPIOB->OTYPER  |=  ((1UL << 8U) | (1UL << 9U));
+    GPIOB->OSPEEDR |=  ((3UL << (8U * 2U)) | (3UL << (9U * 2U)));
+    GPIOB->PUPDR   &= ~((3UL << (8U * 2U)) | (3UL << (9U * 2U)));
+    GPIOB->PUPDR   |=  ((1UL << (8U * 2U)) | (1UL << (9U * 2U)));
+    GPIOB->AFR[1]  &= ~((0xFUL << 0U) | (0xFUL << 4U));
+    GPIOB->AFR[1]  |=  ((4UL << 0U)   | (4UL << 4U));
 
-/* Proportional error controller + slew-rate limiter:
- * Prevents sudden step commands so SG90 servos move smoothly without jitter. */
-static float StepSmooth(float cur, float target) {
-    float err  = target - cur;
-    float step = clampf(KP_TRACK * err, -MAX_SERVO_STEP, MAX_SERVO_STEP);
+    I2C1->CR1 = I2C_CR1_SWRST;
+    I2C1->CR1 = 0;
+
+    /* 100 kHz Standard Mode @ 16 MHz APB1 */
+    I2C1->CR2   = 16UL;
+    I2C1->CCR   = 80UL;
+    I2C1->TRISE = 17UL;
+    I2C1->CR1  |= I2C_CR1_PE;
+}
+
+static void ModulinoBuzzer_Tone(uint32_t freq_hz, uint32_t duration_ms) {
+    uint8_t payload[8] = {
+        (uint8_t)(freq_hz & 0xFFU),
+        (uint8_t)((freq_hz >> 8U) & 0xFFU),
+        (uint8_t)((freq_hz >> 16U) & 0xFFU),
+        (uint8_t)((freq_hz >> 24U) & 0xFFU),
+        (uint8_t)(duration_ms & 0xFFU),
+        (uint8_t)((duration_ms >> 8U) & 0xFFU),
+        (uint8_t)((duration_ms >> 16U) & 0xFFU),
+        (uint8_t)((duration_ms >> 24U) & 0xFFU)
+    };
+
+    uint32_t t0 = TIM5->CNT;
+    while (I2C1->SR2 & I2C_SR2_BUSY) {
+        if ((TIM5->CNT - t0) > I2C_TIMEOUT_US) return;
+    }
+
+    I2C1->CR1 |= I2C_CR1_START;
+    t0 = TIM5->CNT;
+    while (!(I2C1->SR1 & I2C_SR1_SB)) {
+        if ((TIM5->CNT - t0) > I2C_TIMEOUT_US) goto stop_i2c;
+    }
+
+    I2C1->DR = MODULINO_BUZZER_ADDR_W;
+    t0 = TIM5->CNT;
+    while (!(I2C1->SR1 & I2C_SR1_ADDR)) {
+        if ((I2C1->SR1 & I2C_SR1_AF) || ((TIM5->CNT - t0) > I2C_TIMEOUT_US)) {
+            I2C1->SR1 &= ~I2C_SR1_AF;
+            goto stop_i2c;
+        }
+    }
+    (void)I2C1->SR1;
+    (void)I2C1->SR2;
+
+    for (int i = 0; i < 8; i++) {
+        t0 = TIM5->CNT;
+        while (!(I2C1->SR1 & I2C_SR1_TXE)) {
+            if ((TIM5->CNT - t0) > I2C_TIMEOUT_US) goto stop_i2c;
+        }
+        I2C1->DR = payload[i];
+    }
+
+    t0 = TIM5->CNT;
+    while (!(I2C1->SR1 & I2C_SR1_BTF)) {
+        if ((TIM5->CNT - t0) > I2C_TIMEOUT_US) break;
+    }
+
+stop_i2c:
+    I2C1->CR1 |= I2C_CR1_STOP;
+}
+
+/* ============================================================================
+ * MEMBERS 2 & 3: Stereo Triangulation, Spatial Arbitration & Cooperative FSM
+ * ============================================================================ */
+
+static float clampf(float v, float lo, float hi) {
+    return (v < lo) ? lo : ((v > hi) ? hi : v);
+}
+
+static float StepSmooth(float cur, float target, float max_step) {
+    float err = target - cur;
+    if (fabsf(err) < DEADBAND_DEG) {
+        return cur; /* Hold steady inside deadband to prevent jitter */
+    }
+    float step = clampf(KP_TRACK * err, -max_step, max_step);
     return clampf(cur + step, AIM_MIN_DEG, AIM_MAX_DEG);
 }
 
-#define D2R 0.017453293f
-#define R2D 57.295779f
+/* Two-phase Slave cueing: fast direct transit when far, smooth +/-10 deg search when close */
+static void SlaveSearch(Track *t, float desSlave, float *angSlave) {
+    if (fabsf(desSlave - *angSlave) > (SLAVE_SCAN_MAX_DEG + 4.0f)) {
+        t->slave_scan = 0.0f;
+        *angSlave = StepSmooth(*angSlave, desSlave, MAX_CUE_STEP);
+        return;
+    }
+
+    float target = clampf(desSlave + t->slave_scan, AIM_MIN_DEG, AIM_MAX_DEG);
+    *angSlave = StepSmooth(*angSlave, target, MAX_SERVO_STEP);
+
+    t->slave_scan += t->slave_dir * SLAVE_SCAN_STEP_DEG;
+    if (t->slave_scan >  SLAVE_SCAN_MAX_DEG) {
+        t->slave_scan =  SLAVE_SCAN_MAX_DEG;
+        t->slave_dir  = -1.0f;
+    }
+    if (t->slave_scan < -SLAVE_SCAN_MAX_DEG) {
+        t->slave_scan = -SLAVE_SCAN_MAX_DEG;
+        t->slave_dir  =  1.0f;
+    }
+}
+
+static float Dist2(float ax, float ay, float bx, float by) {
+    float dx = ax - bx;
+    float dy = ay - by;
+    return dx * dx + dy * dy;
+}
 
 static void Track_Init(Track *t) {
-    memset(t, 0, sizeof(*t));
-    t->out_offset = 0.0f;
-    t->out_dir    = 1.0f;
+    t->locked     = 0U;
+    t->hit_streak = 0U;
     t->angL       = START_LEFT_DEG;
     t->angR       = START_RIGHT_DEG;
+    t->out_offset = 0.0f;
+    t->out_dir    = 1.0f;
+    t->tx         = 0.0f;
+    t->ty         = 0.0f;
+    t->misses     = 0U;
+    t->slave_scan = 0.0f;
     t->slave_dir  = 1.0f;
+    t->cand_x     = 0.0f;
+    t->cand_y     = 0.0f;
 }
 
 static void Track_Update(Track *t, float aL, float dL, float aR, float dR) {
-    /* Primary lock condition: object detected within 4.5 .. 20.0 cm */
+    /* Range gating: 20 cm primary lock zone, 26 cm secondary assist window */
     int lockL = (dL >= RANGE_MIN_CM && dL <= LOCK_MAX_CM);
     int lockR = (dR >= RANGE_MIN_CM && dR <= LOCK_MAX_CM);
 
-    /* Geometric assist window: once one turret is locked (<20 cm), allow the
-     * partner turret (up to 16 cm farther due to baseline offset) to fuse up to 26 cm */
-    if (t->locked) {
-        if (lockL && !lockR && dR >= RANGE_MIN_CM && dR <= 26.0f) lockR = 1;
-        if (lockR && !lockL && dL >= RANGE_MIN_CM && dL <= 26.0f) lockL = 1;
+    if (lockL && !lockR && dR >= RANGE_MIN_CM && dR <= ASSIST_MAX_CM) lockR = 1;
+    if (lockR && !lockL && dL >= RANGE_MIN_CM && dL <= ASSIST_MAX_CM) lockL = 1;
+
+    /* Member 2: Polar-to-Cartesian Forward Kinematics */
+    float xL = 0.0f, yL = 0.0f, xR = 0.0f, yR = 0.0f;
+    if (lockL) {
+        xL = TURRET_L_X + dL * cosf(aL * D2R);
+        yL =              dL * sinf(aL * D2R);
+    }
+    if (lockR) {
+        xR = TURRET_R_X + dR * cosf(aR * D2R);
+        yR =              dR * sinf(aR * D2R);
     }
 
-    /* Polar-to-Cartesian transformation in world coordinates (origin at baseline center) */
-    float xL = 0.0f, yL = 0.0f, xR = 0.0f, yR = 0.0f;
-    if (lockL) { xL = TURRET_L_X + dL * cosf(aL * D2R); yL = dL * sinf(aL * D2R); }
-    if (lockR) { xR = TURRET_R_X + dR * cosf(aR * D2R); yR = dR * sinf(aR * D2R); }
+    const float gate2  = TRACK_GATE_CM * TRACK_GATE_CM;
+    const float cand2  = CAND_GATE_CM  * CAND_GATE_CM;
+    const float agree2 = AGREE_MAX_CM  * AGREE_MAX_CM;
+    int haveTrack = (t->locked && t->ty > 0.1f);
+
+    /* Same-object check 1: reject readings far from active locked track */
+    if (haveTrack) {
+        if (lockL && Dist2(xL, yL, t->tx, t->ty) > gate2) lockL = 0;
+        if (lockR && Dist2(xR, yR, t->tx, t->ty) > gate2) lockR = 0;
+    }
+
+    /* Same-object check 2: arbitrate if L and R see two different objects */
+    if (lockL && lockR && Dist2(xL, yL, xR, yR) > agree2) {
+        int keepL;
+        if (haveTrack) {
+            keepL = (Dist2(xL, yL, t->tx, t->ty) <= Dist2(xR, yR, t->tx, t->ty));
+        } else {
+            keepL = (dL <= dR);
+        }
+        if (keepL) lockR = 0;
+        else       lockL = 0;
+    }
 
     if (lockL || lockR) {
-        t->misses = 0U;
-
-        /* Require CONFIRM_HITS consecutive detections before engaging lock */
-        if (!t->locked) {
-            if (++t->hit_streak < CONFIRM_HITS) return;
-            t->locked = 1U;
+        /* Member 2: Sensor Fusion */
+        float nx, ny;
+        if (lockL && lockR) {
+            nx = 0.5f * (xL + xR);
+            ny = 0.5f * (yL + yR);
+        } else if (lockL) {
+            nx = xL;
+            ny = yL;
+        } else {
+            nx = xR;
+            ny = yR;
         }
 
-        if (lockL && lockR) {
-            /* CASE 1: DUAL-SENSOR STEREO LOCK
-             * Fuse both Cartesian estimates and smoothly aim both turrets at (tx, ty) */
-            float nx = 0.5f * (xL + xR);
-            float ny = 0.5f * (yL + yR);
-            if (t->tx == 0.0f && t->ty == 0.0f) { t->tx = nx; t->ty = ny; }
-            else {
-                t->tx = 0.65f * t->tx + 0.35f * nx;
-                t->ty = 0.65f * t->ty + 0.35f * ny;
+        /* Strict 3-hit spatial confirmation gate (no 1-cycle bypass) */
+        if (!t->locked) {
+            if (t->hit_streak > 0U &&
+                Dist2(nx, ny, t->cand_x, t->cand_y) > cand2) {
+                t->hit_streak = 0U;
             }
-            t->slave_scan = 0.0f;
-
-            float desL = atan2f(t->ty, t->tx - TURRET_L_X) * R2D;
-            float desR = atan2f(t->ty, t->tx - TURRET_R_X) * R2D;
-
-            t->angL = StepSmooth(t->angL, desL);
-            t->angR = StepSmooth(t->angR, desR);
-
-        } else if (lockL && !lockR) {
-            /* CASE 2: LEFT TURRET = MASTER, RIGHT TURRET = SLAVE
-             * Left holds target; Right computes inverse kinematics to (tx, ty)
-             * and sweeps +/-12 deg around the cue bearing until it acquires echo */
-            if (t->tx == 0.0f && t->ty == 0.0f) { t->tx = xL; t->ty = yL; }
-            else {
-                t->tx = 0.70f * t->tx + 0.30f * xL;
-                t->ty = 0.70f * t->ty + 0.30f * yL;
+            t->cand_x = nx;
+            t->cand_y = ny;
+            if (++t->hit_streak < CONFIRM_HITS) {
+                return;
             }
+            t->locked = 1U;
+        }
+        t->misses = 0U;
 
-            float desL = atan2f(t->ty, t->tx - TURRET_L_X) * R2D;
-            float desR = atan2f(t->ty, t->tx - TURRET_R_X) * R2D;
-
-            t->angL = StepSmooth(t->angL, desL);
-            t->angR = StepSmooth(t->angR, desR + t->slave_scan);
-
-            if (fabsf(desR - t->angR) < 6.0f) {
-                t->slave_scan += t->slave_dir * 2.0f;
-                if (t->slave_scan >  12.0f) { t->slave_scan =  12.0f; t->slave_dir = -1.0f; }
-                if (t->slave_scan < -12.0f) { t->slave_scan = -12.0f; t->slave_dir =  1.0f; }
-            }
-
+        /* Exponential low-pass filter on world coordinates */
+        if (t->ty <= 0.1f) {
+            t->tx = nx;
+            t->ty = ny;
         } else {
-            /* CASE 3: RIGHT TURRET = MASTER, LEFT TURRET = SLAVE
-             * Right holds target; Left slews inward to intersect target beam */
-            if (t->tx == 0.0f && t->ty == 0.0f) { t->tx = xR; t->ty = yR; }
-            else {
-                t->tx = 0.70f * t->tx + 0.30f * xR;
-                t->ty = 0.70f * t->ty + 0.30f * yR;
-            }
+            t->tx = (1.0f - ALPHA_POS) * t->tx + ALPHA_POS * nx;
+            t->ty = (1.0f - ALPHA_POS) * t->ty + ALPHA_POS * ny;
+        }
 
-            float desR = atan2f(t->ty, t->tx - TURRET_R_X) * R2D;
-            float desL = atan2f(t->ty, t->tx - TURRET_L_X) * R2D;
+        /* Member 3: Inverse Kinematics (atan2f) & Master-Slave Cueing */
+        float desL = atan2f(t->ty, t->tx - TURRET_L_X) * R2D;
+        float desR = atan2f(t->ty, t->tx - TURRET_R_X) * R2D;
 
-            t->angR = StepSmooth(t->angR, desR);
-            t->angL = StepSmooth(t->angL, desL + t->slave_scan);
-
-            if (fabsf(desL - t->angL) < 6.0f) {
-                t->slave_scan += t->slave_dir * 2.0f;
-                if (t->slave_scan >  12.0f) { t->slave_scan =  12.0f; t->slave_dir = -1.0f; }
-                if (t->slave_scan < -12.0f) { t->slave_scan = -12.0f; t->slave_dir =  1.0f; }
-            }
+        if (lockL && lockR) {
+            /* Dual-Sensor Stereo Lock */
+            t->slave_scan = 0.0f;
+            t->slave_dir  = 1.0f;
+            t->angL = StepSmooth(t->angL, desL, MAX_SERVO_STEP);
+            t->angR = StepSmooth(t->angR, desR, MAX_SERVO_STEP);
+        } else if (lockL) {
+            /* Left = Master, Right = Slave */
+            t->angL = StepSmooth(t->angL, desL, MAX_SERVO_STEP);
+            SlaveSearch(t, desR, &t->angR);
+        } else {
+            /* Right = Master, Left = Slave */
+            t->angR = StepSmooth(t->angR, desR, MAX_SERVO_STEP);
+            SlaveSearch(t, desL, &t->angL);
         }
         return;
     }
 
     t->hit_streak = 0U;
 
-    /* Target temporarily lost while locked: micro-dither before unlocking */
+    /* LOST_DITHER STATE: hold steady for 2 misses, then gentle +/-1.2 deg dither */
     if (t->locked) {
         if (++t->misses > LOST_LIMIT) {
-            /* Release lock and reset to center-cross diverging scan */
             t->locked     = 0U;
             t->tx         = 0.0f;
             t->ty         = 0.0f;
+            t->cand_x     = 0.0f;
+            t->cand_y     = 0.0f;
             t->slave_scan = 0.0f;
+            t->slave_dir  = 1.0f;
             t->out_offset = 0.0f;
             t->out_dir    = 1.0f;
             t->angL       = START_LEFT_DEG;
             t->angR       = START_RIGHT_DEG;
-        } else {
-            float dither = (t->misses & 1U) ? 2.0f : -2.0f;
+        } else if (t->misses > 2U) {
+            float dither = ((t->misses >> 1U) & 1U) ? 1.2f : -1.2f;
             t->angL = clampf(t->angL + dither, AIM_MIN_DEG, AIM_MAX_DEG);
             t->angR = clampf(t->angR - dither, AIM_MIN_DEG, AIM_MAX_DEG);
         }
         return;
     }
 
-    /* SCANNING STATE: Outward diverging sweep from 65/115 deg center-cross */
+    /* SCANNING STATE: Smooth outward diverging sweep from 65/115 deg */
     t->out_offset += t->out_dir * SCAN_STEP_DEG;
     if (t->out_offset >= SWEEP_SPAN_DEG) { t->out_offset = SWEEP_SPAN_DEG; t->out_dir = -1.0f; }
     if (t->out_offset <= 0.0f)           { t->out_offset = 0.0f;           t->out_dir =  1.0f; }
@@ -445,47 +577,64 @@ static void Track_Update(Track *t, float aL, float dL, float aR, float dR) {
     t->angR = START_RIGHT_DEG - t->out_offset;   /* 115 -> 30 deg */
 }
 
-/* ----------------------------------------------------------------------------
- * Main Deterministic Super-Loop (65 ms Fixed Cycle)
- * ---------------------------------------------------------------------------- */
+/* ============================================================================
+ * MAIN: Peripheral Init & 80 ms Deterministic Super-Loop
+ * ============================================================================ */
 int main(void) {
-    char  msg[UART_MSG_MAX];
-    Track trk;
+    /* Enable Cortex-M4 Hardware FPU (CP10 & CP11 Full Access) */
+    SCB->CPACR |= (3UL << 20U) | (3UL << 22U);
+    __DSB();
+    __ISB();
 
     SysTick_1ms_Init();
     LED_Init();
     Servos_Init();
-    Sonars_Init();
+    Sonars_Init();           /* Starts TIM5 (required for I2C timeout too) */
     UART2_Init();
+    Buzzer_I2C1_Init();
+
+    Track trk;
     Track_Init(&trk);
 
-    /* Hold initial 25-deg inward cross alignment for 1 second at startup */
-    Servo_SetAngle(0, START_LEFT_DEG);
-    Servo_SetAngle(1, START_RIGHT_DEG);
-    Delay_ms(1000U);
+    /* Move to initial 65/115 deg center-cross pose & play startup beep */
+    Servo_SetAngle(0, trk.angL);
+    Servo_SetAngle(1, trk.angR);
+    ModulinoBuzzer_Tone(1000U, 150U);
+    Delay_ms(1000UL);
+
+    char msg[UART_MSG_MAX];
+    uint8_t prevLocked = 0U;
 
     for (;;) {
         uint32_t t0 = g_msTicks;
-        float aL = trk.angL, aR = trk.angR;
+        float aL = trk.angL;
+        float aR = trk.angR;
 
-        /* 1. Command both servos and wait 28 ms for mechanical settling */
+        /* 1. Command both servos once at t=0 and wait 38 ms for full electrical/mechanical settle */
         Servo_SetAngle(0, aL);
         Servo_SetAngle(1, aR);
         while ((g_msTicks - t0) < SETTLE_MS) { }
 
-        /* 2. Staggered ultrasonic pings (22 ms gap prevents acoustic crosstalk) */
-        float dL = Sonar_MeasureCm(0);   /* Left sensor  (PB4/PB5) */
+        /* 2. Staggered ultrasonic pings (32 ms gap eliminates acoustic crosstalk) */
+        float dL = Sonar_MeasureCm(0);
         while ((g_msTicks - t0) < (SETTLE_MS + PING_GAP_MS)) { }
-        float dR = Sonar_MeasureCm(1);   /* Right sensor (PA8/PA9) */
+        float dR = Sonar_MeasureCm(1);
 
-        /* 3. Run stereo triangulation & closed-loop angle update */
+        /* 3. Stereo triangulation & cooperative closed-loop angle update */
         Track_Update(&trk, aL, dL, aR, dR);
 
-        /* 4. Update onboard PA5 LED (ON = Target Locked) */
+        /* 4. Update PA5 LED & Modulino Buzzer on lock/unlock transitions */
         if (trk.locked) GPIOA->BSRR = (1UL << 5U);
         else            GPIOA->BSRR = (1UL << (5U + 16U));
 
-        /* 5. Transmit CSV telemetry frame via non-blocking DMA */
+        if (trk.locked && !prevLocked) {
+            ModulinoBuzzer_Tone(1800U, 120U); /* High chirp on target lock */
+        } else if (!trk.locked && prevLocked) {
+            ModulinoBuzzer_Tone(0U, 10U);     /* Mute on unlock            */
+        }
+        prevLocked = trk.locked;
+
+        /* 5. Transmit CSV telemetry via non-blocking DMA */
         snprintf(msg, sizeof(msg), "%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%u\r\n",
                  aL, dL, aR, dR,
                  trk.locked ? trk.tx : 0.0f,
@@ -493,7 +642,7 @@ int main(void) {
                  (unsigned)trk.locked);
         UART2_Send(msg);
 
-        /* 6. Pad remainder of 65 ms cycle for deterministic sample rate */
+        /* 6. Pad remainder of 80 ms cycle for deterministic sample rate */
         while ((g_msTicks - t0) < CYCLE_MS) { }
     }
 }
